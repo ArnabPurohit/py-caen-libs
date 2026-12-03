@@ -1,0 +1,7 @@
+{
+  "systemtype": "SY4527",
+  "linktype": "TCPIP",
+  "arg": "<crate-ip-address>",
+  "username": "<crate-username>",
+  "password": "<crate-password>"
+}

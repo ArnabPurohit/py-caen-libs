@@ -592,3 +592,8 @@ FodyWeavers.xsd
 # Additional files built by Visual Studio
 
 # End of https://www.toptal.com/developers/gitignore/api/visualstudio,python,visualstudiocode,jupyternotebooks
+
+### Lab deployment (added 2026-12-03) ###
+# config.json holds the SY4527 crate username and password.
+# Only the placeholder template config.json.example is committed.
+config.json
