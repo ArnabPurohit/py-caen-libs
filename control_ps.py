@@ -51,36 +51,45 @@ class Channel(object):
 # Only the end point of the ladder is an operator input, because GIPHT itself
 # varies it (-350 V naked, -800 V encapsulated).
 # ---------------------------------------------------------------------------
-IV_FINE_STEP_V = -10.0      # ivNakedFineStepsizeV / ivEncapFineStepsizeV
-IV_FINE_RANGE_V = -200.0    # ivNakedFineRangeV / ivEncapFineRangeV
-IV_COARSE_STEP_V = -20.0    # ivNakedCoarseStepsizeV / ivEncapCoarseStepsizeV
+IV_FINE_STEP_V = 10.0       # ivNakedFineStepsizeV / ivEncapFineStepsizeV
+IV_FINE_RANGE_V = 200.0     # ivNakedFineRangeV / ivEncapFineRangeV
+IV_COARSE_STEP_V = 20.0     # ivNakedCoarseStepsizeV / ivEncapCoarseStepsizeV
 IV_SETTLING_S = 1.0         # ivSettlingTimeMs: 1000
 IV_READOUTS = 3             # ivPsReadoutsN: 3
-IV_VMAX_LIMIT_V = -800.0    # refuse anything beyond GIPHT's own maximum
+IV_VMAX_LIMIT_V = 800.0     # refuse anything beyond GIPHT's own maximum
 
 
 def iv_ladder(vmax):
-    """GIPHT's ladder: fine steps to -200 V, then coarse steps out to vmax.
+    """GIPHT's ladder: fine steps to 200 V, then coarse steps out to vmax.
 
-    Always returns negative volts regardless of the sign given, and always
-    ends exactly on vmax so the last rung is the requested bias.
+    Returns POSITIVE magnitudes.  A CAEN channel takes V0Set as a magnitude
+    and applies the board's own polarity itself, so a negative setpoint comes
+    back as "CAENHV_SetChParam failed: Value out of range".  The dashboard
+    still offers the bias as -350/-600/-800 V, which is the physical sign and
+    matches GIPHT; the magnitude is what goes on the wire.
+
+    The sign given is ignored, and the ladder always ends exactly on vmax so
+    the last rung is the requested bias.
     """
-    vmax = -abs(float(vmax))
-    if vmax < IV_VMAX_LIMIT_V:
+    vmax = abs(float(vmax))
+    if vmax > IV_VMAX_LIMIT_V:
         raise ValueError("vmax %.1f V is beyond the %.1f V limit"
                          % (vmax, IV_VMAX_LIMIT_V))
-    if vmax > IV_FINE_STEP_V:
+    if vmax < IV_FINE_STEP_V:
         raise ValueError("vmax %.1f V is smaller than one fine step" % vmax)
 
+    # Stepped by index rather than by accumulation, so no float drift creeps
+    # into the setpoints actually written to the crate.
     steps = []
-    v = 0.0
-    while v >= max(IV_FINE_RANGE_V, vmax):
-        steps.append(round(v, 3))
-        v += IV_FINE_STEP_V
-    v = IV_FINE_RANGE_V + IV_COARSE_STEP_V
-    while v >= vmax:
-        steps.append(round(v, 3))
-        v += IV_COARSE_STEP_V
+    fine_end = min(IV_FINE_RANGE_V, vmax)
+    i = 0
+    while i * IV_FINE_STEP_V <= fine_end + 1e-9:
+        steps.append(round(i * IV_FINE_STEP_V, 3))
+        i += 1
+    i = 1
+    while IV_FINE_RANGE_V + i * IV_COARSE_STEP_V <= vmax + 1e-9:
+        steps.append(round(IV_FINE_RANGE_V + i * IV_COARSE_STEP_V, 3))
+        i += 1
     if steps[-1] != vmax:
         steps.append(vmax)
     return steps
@@ -161,6 +170,7 @@ class PowerSupply(object):
                      len(ladder), ladder[-1], len(selected))
 
         aborted = False
+        failed = None
         try:
             # Compliance and trip are left exactly as dcs.yaml configured them;
             # the scan deliberately does not touch I0Set or Trip.
@@ -206,8 +216,8 @@ class PowerSupply(object):
                     "setpoint": voltage,
                 })
         except Exception as exc:                      # noqa: BLE001
+            failed = str(exc)
             logging.exception("IV scan failed")
-            self._iv_publish("state", {"state": "error", "reason": str(exc)})
         finally:
             # Always bring the bias back down, on success, abort or error.
             # Pw is left as it is so the operator keeps control of the channel.
@@ -219,12 +229,18 @@ class PowerSupply(object):
                     logging.exception("could not ramp slot %s channel %s back to 0 V",
                                       entry["slot"], entry["channel"])
 
-        self._iv_publish("state", {
-            "state": "aborted" if aborted else "done",
-            "start": started, "stop": now(),
+        # One final state message, and it has to tell the truth: publishing
+        # "error" and then an unconditional "done" left a scan that failed on
+        # the very first setpoint reading as "done" on the dashboard.
+        state = "error" if failed else ("aborted" if aborted else "done")
+        payload = {
+            "state": state, "start": started, "stop": now(),
             "vmax": ladder[-1], "channels": selected,
-        })
-        logging.info("IV scan %s", "aborted" if aborted else "finished")
+        }
+        if failed:
+            payload["reason"] = failed
+        self._iv_publish("state", payload)
+        logging.info("IV scan %s%s", state, (": %s" % failed) if failed else "")
 
     def command(self, topic: str, message: Union[bytes, float, int]) -> None:
         for count, value in enumerate(topic.split("/")):
