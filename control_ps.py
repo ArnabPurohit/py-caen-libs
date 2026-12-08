@@ -16,6 +16,8 @@ from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from caen_libs import caenhvwrapper as hv
 import paho.mqtt.client as mqtt
 from dataclasses import dataclass
+import datetime
+import threading
 import time
 import json
 import logging
@@ -39,6 +41,51 @@ class Channel(object):
     ireq: float = 0.0
 
 
+# ---------------------------------------------------------------------------
+# IV scan
+#
+# The step pattern and timing are deliberately NOT configurable: they are
+# fixed to the values GIPHT uses (settings/testConditions.yml on lyocms36),
+# so our curves are directly comparable with the reception-test ones and an
+# operator cannot mistype a step size while high voltage is on the sensors.
+# Only the end point of the ladder is an operator input, because GIPHT itself
+# varies it (-350 V naked, -800 V encapsulated).
+# ---------------------------------------------------------------------------
+IV_FINE_STEP_V = -10.0      # ivNakedFineStepsizeV / ivEncapFineStepsizeV
+IV_FINE_RANGE_V = -200.0    # ivNakedFineRangeV / ivEncapFineRangeV
+IV_COARSE_STEP_V = -20.0    # ivNakedCoarseStepsizeV / ivEncapCoarseStepsizeV
+IV_SETTLING_S = 1.0         # ivSettlingTimeMs: 1000
+IV_READOUTS = 3             # ivPsReadoutsN: 3
+IV_VMAX_LIMIT_V = -800.0    # refuse anything beyond GIPHT's own maximum
+
+
+def iv_ladder(vmax):
+    """GIPHT's ladder: fine steps to -200 V, then coarse steps out to vmax.
+
+    Always returns negative volts regardless of the sign given, and always
+    ends exactly on vmax so the last rung is the requested bias.
+    """
+    vmax = -abs(float(vmax))
+    if vmax < IV_VMAX_LIMIT_V:
+        raise ValueError("vmax %.1f V is beyond the %.1f V limit"
+                         % (vmax, IV_VMAX_LIMIT_V))
+    if vmax > IV_FINE_STEP_V:
+        raise ValueError("vmax %.1f V is smaller than one fine step" % vmax)
+
+    steps = []
+    v = 0.0
+    while v >= max(IV_FINE_RANGE_V, vmax):
+        steps.append(round(v, 3))
+        v += IV_FINE_STEP_V
+    v = IV_FINE_RANGE_V + IV_COARSE_STEP_V
+    while v >= vmax:
+        steps.append(round(v, 3))
+        v += IV_COARSE_STEP_V
+    if steps[-1] != vmax:
+        steps.append(vmax)
+    return steps
+
+
 
 class PowerSupply(object):
     def __init__(self, name: str, device, n_channels: int = 1):
@@ -49,6 +96,135 @@ class PowerSupply(object):
         self.sys_props = device.get_sys_prop_list()
         self.channels = [Channel(i) for i in range(n_channels)]
         self.name = name
+        self.client = None            # set by run(), used to publish IV points
+        self._iv_thread = None
+        self._iv_abort = threading.Event()
+
+    # -- IV scan ----------------------------------------------------------
+    def _iv_publish(self, suffix, payload):
+        if self.client is not None:
+            self.client.publish("/{}/iv/{}".format(self.name, suffix),
+                                json.dumps(payload))
+
+    def iv_running(self):
+        return self._iv_thread is not None and self._iv_thread.is_alive()
+
+    def start_iv_scan(self, message):
+        """Kick off a scan in its own thread.
+
+        It MUST NOT run on the paho callback thread: that thread is also what
+        delivers /cmd messages, so a scan running there would make the abort
+        command undeliverable for the whole ramp -- the one moment an operator
+        is most likely to need it.
+        """
+        if self.iv_running():
+            self._iv_publish("state", {"state": "rejected",
+                                       "reason": "a scan is already running"})
+            return
+
+        try:
+            request = json.loads(message)
+            vmax = request["vmax"]
+            channels = request["channels"]
+            if not channels:
+                raise ValueError("no channels selected")
+            selected = [{"slot": int(c["slot"]), "channel": int(c["channel"]),
+                         "module": str(c.get("module", ""))} for c in channels]
+            ladder = iv_ladder(vmax)
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            self._iv_publish("state", {"state": "rejected", "reason": str(exc)})
+            logging.error("IV scan rejected: %s", exc)
+            return
+
+        self._iv_abort.clear()
+        self._iv_thread = threading.Thread(
+            target=self._iv_worker, args=(selected, ladder), daemon=True)
+        self._iv_thread.start()
+
+    def abort_iv_scan(self):
+        if not self.iv_running():
+            self._iv_publish("state", {"state": "idle", "reason": "no scan running"})
+            return
+        logging.warning("IV scan abort requested")
+        self._iv_abort.set()
+
+    def _iv_worker(self, selected, ladder):
+        def now():
+            return datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+        started = now()
+        self._iv_publish("state", {
+            "state": "running", "start": started, "rungs": len(ladder),
+            "vmax": ladder[-1], "channels": selected,
+        })
+        logging.info("IV scan: %d rungs to %.1f V on %d channel(s)",
+                     len(ladder), ladder[-1], len(selected))
+
+        aborted = False
+        try:
+            # Compliance and trip are left exactly as dcs.yaml configured them;
+            # the scan deliberately does not touch I0Set or Trip.
+            for entry in selected:
+                self.device.set_ch_param(entry["slot"], [entry["channel"]], "V0Set", 0.0)
+                self.device.set_ch_param(entry["slot"], [entry["channel"]], "Pw", 1)
+
+            for index, voltage in enumerate(ladder):
+                if self._iv_abort.is_set():
+                    aborted = True
+                    break
+                for entry in selected:
+                    self.device.set_ch_param(entry["slot"], [entry["channel"]],
+                                             "V0Set", float(voltage))
+
+                # Wait GIPHT's settling time, but in slices so an abort during
+                # the wait is acted on promptly instead of a second later.
+                if self._iv_abort.wait(timeout=IV_SETTLING_S):
+                    aborted = True
+                    break
+
+                points = []
+                for entry in selected:
+                    vmon = imon = None
+                    for _ in range(IV_READOUTS):
+                        vmon = self.device.get_ch_param(
+                            entry["slot"], [entry["channel"]], "VMon")[0]
+                        imon = self.device.get_ch_param(
+                            entry["slot"], [entry["channel"]], "IMon")[0]
+                    points.append({
+                        "slot": entry["slot"], "channel": entry["channel"],
+                        "module": entry["module"], "setpoint": voltage,
+                        "voltage": vmon,
+                        # IMon is microampere; publish nanoampere, the unit
+                        # POTATO's IV files use.
+                        "current_na": None if imon is None else imon * 1e3,
+                        "timestamp": now(),
+                    })
+                self._iv_publish("point", {"index": index, "points": points})
+                self._iv_publish("progress", {
+                    "index": index, "total": len(ladder),
+                    "percent": int(round(100.0 * (index + 1) / len(ladder))),
+                    "setpoint": voltage,
+                })
+        except Exception as exc:                      # noqa: BLE001
+            logging.exception("IV scan failed")
+            self._iv_publish("state", {"state": "error", "reason": str(exc)})
+        finally:
+            # Always bring the bias back down, on success, abort or error.
+            # Pw is left as it is so the operator keeps control of the channel.
+            for entry in selected:
+                try:
+                    self.device.set_ch_param(entry["slot"], [entry["channel"]],
+                                             "V0Set", 0.0)
+                except Exception:                     # noqa: BLE001
+                    logging.exception("could not ramp slot %s channel %s back to 0 V",
+                                      entry["slot"], entry["channel"])
+
+        self._iv_publish("state", {
+            "state": "aborted" if aborted else "done",
+            "start": started, "stop": now(),
+            "vmax": ladder[-1], "channels": selected,
+        })
+        logging.info("IV scan %s", "aborted" if aborted else "finished")
 
     def command(self, topic: str, message: Union[bytes, float, int]) -> None:
         for count, value in enumerate(topic.split("/")):
@@ -61,10 +237,18 @@ class PowerSupply(object):
         #device_name, cmd, command, slot, channel = topic.split("/")[1:]
         if cmd != "cmd":
             raise ValueError("command messages should be of the form /device_name/cmd/#")
-        commands = ["switch", "setv", "switchall", "setmc", "setgrp", "setrus", "setrds", "setrus_old", "setrds_old", "settrip", "reset_intlck", "reinit"]
+        commands = ["switch", "setv", "switchall", "setmc", "setgrp", "setrus", "setrds", "setrus_old", "setrds_old", "settrip", "reset_intlck", "reinit", "ivscan", "ivabort"]
         if device_name != self.name:
             raise ValueError("wrong hv! ", device_name, self.name)
         message = message.decode("utf-8")
+        # Handled before anything else: these two take no slot/channel in the
+        # topic, and ivabort must get through while a scan holds the hardware.
+        if command == "ivabort":
+            self.abort_iv_scan()
+            return
+        elif command == "ivscan":
+            self.start_iv_scan(message)
+            return
         if command == "switch":
             if message == "on":
                 self.device.set_ch_param(slot, [channel], "Pw", 1)
@@ -425,6 +609,7 @@ def run(device, mqtt_host):
     client.on_connect = on_connect
     client.on_message = on_message
     client.device = device
+    device.client = client      # lets the IV scan thread publish its points
     client.connect(mqtt_host, 1883, 60)
     client.loop_start()
     
